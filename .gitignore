@@ -1,0 +1,5 @@
+.env
+settings.json
+/target
+*.db
+Cargo.lock
