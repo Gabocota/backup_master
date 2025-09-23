@@ -1,18 +1,43 @@
 use dotenvy::dotenv;
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, create_dir_all};
 use rusqlite::{params, Connection, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::path::Path;
 use chrono::{Local};
+use walkdir::WalkDir;
 
 fn copy(src: &str, targ: &str) -> Result<(), Box<dyn std::error::Error>> {
     let source = Path::new(src);
-        let destination = Path::new(targ);
+    let destination = Path::new(targ);
 
-    fs::copy(&source, &destination)?;
+    if source.is_file() {
+        if let Some(parent) = destination.parent() {
+            create_dir_all(parent)?;
+        }
+        fs::copy(&source, &destination)?;
+    } else if source.is_dir() {
+        for entry in WalkDir::new(source) {
+            let entry = entry?;
+            let rel_path = entry.path().strip_prefix(source)?;
+            let dest_path = destination.join(rel_path);
+
+            if entry.path().is_dir() {
+                create_dir_all(&dest_path)?;
+            } else {
+                if let Some(parent) = dest_path.parent() {
+                    create_dir_all(parent)?;
+                }
+                fs::copy(entry.path(), &dest_path)?;
+            }
+        }
+    } else {
+        return Err(format!("Source {} is neither a file nor a directory", src).into());
+    }
+    println!("BACKUP = {} -> {}", src, targ);
     Ok(())
 }
+
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     dotenv().ok();
@@ -39,12 +64,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for target in targets {
         let source_str = target["source"].as_str().unwrap();
         let orig_target_str = target["target"].as_str().unwrap();
-        let (base, ext) = match orig_target_str.rfind('.') {
-            Some(pos) => (&orig_target_str[..pos], &orig_target_str[pos..]),
-            None => (orig_target_str, ""),
+
+        let new_string = if Path::new(orig_target_str).is_dir() {
+            format!("{}_bak{}", orig_target_str, formatted)
+        } else {
+            let (base, ext) = match orig_target_str.rfind('.') {
+                Some(pos) => (&orig_target_str[..pos], &orig_target_str[pos..]),
+                None => (orig_target_str, ""),
+            };
+            format!("{}_bak{}_{}", base, formatted, ext)
         };
-        let new_string = format!("{}_bak{}_{}", base, formatted, ext);
-        let target_str: &str =  &new_string;
+
+        let target_str: &str = &new_string;
 
         let interval: i64 = target["interval"].as_i64().unwrap();
         
