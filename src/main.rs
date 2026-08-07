@@ -7,28 +7,77 @@ use std::path::Path;
 use chrono::{Local};
 use walkdir::WalkDir;
 
+const MAX_COPIES: usize = 2;
+
+fn track_and_prune(db: &Connection, target: &str, path: &str, created_at: i64) -> Result<(), Box<dyn std::error::Error>> {
+    db.execute(
+        "INSERT INTO backups (target, path, created_at) VALUES (?1, ?2, ?3)",
+        params![target, path, created_at],
+    )?;
+
+    let mut stmt = db.prepare(
+        "SELECT path FROM backups WHERE target = ?1 ORDER BY created_at ASC",
+    )?;
+    let paths: Vec<String> = stmt
+        .query_map(params![target], |row| row.get(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    if paths.len() > MAX_COPIES {
+        let to_delete = &paths[..paths.len() - MAX_COPIES];
+        for old_path in to_delete {
+            let p = Path::new(old_path);
+            if p.is_dir() {
+                fs::remove_dir_all(p)?;
+            } else if p.is_file() {
+                fs::remove_file(p)?;
+            }
+            db.execute("DELETE FROM backups WHERE path = ?1", params![old_path])?;
+            println!("PRUNED old backup: {}", old_path);
+        }
+    }
+
+    Ok(())
+}
+
 fn copy(src: &str, targ: &str) -> Result<(), Box<dyn std::error::Error>> {
     let source = Path::new(src);
     let destination = Path::new(targ);
 
+    if !source.exists() {
+        return Err(format!("Source {} does not exist", src).into());
+    }
+
     if source.is_file() {
         if let Some(parent) = destination.parent() {
-            create_dir_all(parent)?;
+            create_dir_all(parent).map_err(|e| {
+                format!("Failed to create parent directory {:?}: {}", parent, e)
+            })?;
         }
-        fs::copy(&source, &destination)?;
+        fs::copy(&source, &destination).map_err(|e| {
+            format!("Failed to copy file {} to {}: {}", src, targ, e)
+        })?;
     } else if source.is_dir() {
         for entry in WalkDir::new(source) {
-            let entry = entry?;
+            let entry = entry.map_err(|e| {
+                format!("Failed to walk directory {}: {}", src, e)
+            })?;
             let rel_path = entry.path().strip_prefix(source)?;
             let dest_path = destination.join(rel_path);
 
             if entry.path().is_dir() {
-                create_dir_all(&dest_path)?;
+                create_dir_all(&dest_path).map_err(|e| {
+                    format!("Failed to create directory {:?}: {}", dest_path, e)
+                })?;
             } else {
                 if let Some(parent) = dest_path.parent() {
-                    create_dir_all(parent)?;
+                    create_dir_all(parent).map_err(|e| {
+                        format!("Failed to create parent directory {:?}: {}", parent, e)
+                    })?;
                 }
-                fs::copy(entry.path(), &dest_path)?;
+                fs::copy(entry.path(), &dest_path).map_err(|e| {
+                    format!("Failed to copy {:?} to {:?}: {}", entry.path(), dest_path, e)
+                })?;
             }
         }
     } else {
@@ -50,6 +99,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "CREATE TABLE IF NOT EXISTS timings (
             target TEXT PRIMARY KEY,
             next INT
+        )",
+        (),
+    )?;
+
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS backups (
+            target TEXT,
+            path TEXT,
+            created_at INT
         )",
         (),
     )?;
@@ -93,6 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {
                 copy(source_str, target_str)?;
+                track_and_prune(&db, orig_target_str, target_str, now_ms)?;
                 db.execute(
                     "INSERT INTO timings (target, next) VALUES (?1, ?2)",
                     params![orig_target_str, now_ms],
@@ -103,6 +162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         copy(source_str, target_str)?;
+        track_and_prune(&db, orig_target_str, target_str, now_ms)?;
 
         db.execute(
             "UPDATE timings SET next = ?1 WHERE target = ?2",
