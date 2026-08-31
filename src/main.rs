@@ -27,13 +27,22 @@ fn track_and_prune(db: &Connection, target: &str, path: &str, created_at: i64) -
         let to_delete = &paths[..paths.len() - MAX_COPIES];
         for old_path in to_delete {
             let p = Path::new(old_path);
-            if p.is_dir() {
-                fs::remove_dir_all(p)?;
+            let removed = if p.is_dir() {
+                fs::remove_dir_all(p)
             } else if p.is_file() {
-                fs::remove_file(p)?;
+                fs::remove_file(p)
+            } else {
+                Ok(())
+            };
+            // Si la poda falla (por ejemplo, por permisos), se conserva la fila
+            // para reintentar en la siguiente corrida y no se aborta el respaldo.
+            match removed {
+                Ok(()) => {
+                    db.execute("DELETE FROM backups WHERE path = ?1", params![old_path])?;
+                    println!("PRUNED old backup: {}", old_path);
+                }
+                Err(e) => eprintln!("ERROR podando {}: {}", old_path, e),
             }
-            db.execute("DELETE FROM backups WHERE path = ?1", params![old_path])?;
-            println!("PRUNED old backup: {}", old_path);
         }
     }
 
@@ -69,6 +78,10 @@ fn copy(src: &str, targ: &str) -> Result<(), Box<dyn std::error::Error>> {
                 create_dir_all(&dest_path).map_err(|e| {
                     format!("Failed to create directory {:?}: {}", dest_path, e)
                 })?;
+            } else if !entry.file_type().is_file() {
+                // Sockets, tuberías y enlaces simbólicos de sesiones de Chromium
+                // (SingletonSocket, SingletonCookie) no son copiables ni respaldables.
+                continue;
             } else {
                 if let Some(parent) = dest_path.parent() {
                     create_dir_all(parent).map_err(|e| {
@@ -150,7 +163,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {
-                copy(source_str, target_str)?;
+                // Un origen faltante no debe abortar la corrida completa:
+                // los objetivos restantes de la lista se quedarían sin respaldo.
+                if let Err(e) = copy(source_str, target_str) {
+                    eprintln!("ERROR respaldando {}: {}", source_str, e);
+                    continue;
+                }
                 track_and_prune(&db, orig_target_str, target_str, now_ms)?;
                 db.execute(
                     "INSERT INTO timings (target, next) VALUES (?1, ?2)",
@@ -161,7 +179,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Err(e) => return Err(Box::new(e)),
         }
 
-        copy(source_str, target_str)?;
+        if let Err(e) = copy(source_str, target_str) {
+            eprintln!("ERROR respaldando {}: {}", source_str, e);
+            continue;
+        }
         track_and_prune(&db, orig_target_str, target_str, now_ms)?;
 
         db.execute(
