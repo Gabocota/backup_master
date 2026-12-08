@@ -14,8 +14,9 @@ for f in /usr/local/bin/hik-urrea/{wifi-connect.sh,wifi-up.sh,install-wifi.sh,pa
          /etc/letsencrypt /var/spool/cron/crontabs; do copiar "$f"; done
 for f in /etc/systemd/system/*.service; do [ -L "$f" ] || copiar "$f"; done
 rm -rf "$destino/usr/local/bin/ddns/bin" "$destino/usr/local/bin/ddns/lib"   # entorno virtual de Python, se recrea
-crontab -l > "$destino/crontab-$(whoami).txt" 2>/dev/null
+for u in root hermes; do crontab -u "$u" -l > "$destino/crontab-$u.txt" 2>/dev/null; done
 dpkg --get-selections > "$destino/paquetes-instalados.txt"
 snap list > "$destino/snaps-instalados.txt" 2>/dev/null
 node --version > "$destino/version-node.txt"
 cp /usr/local/bin/sysc/apps.db "$destino/sysc-apps.db"
+cp /usr/local/bin/backup_master/settings.json /usr/local/bin/backup_master/GUIA-RESTAURACION.md "$destino/"
