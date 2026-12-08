@@ -28,10 +28,9 @@ chmod 700 /usr/local/bin/backup_master/.env /usr/local/bin/backup_master/recolec
           /usr/local/bin/backup_master/respaldo-remoto.sh /usr/local/bin/backup_master/run.sh
 chmod 755 /usr/local/bin/backup_master/alerta-disco.sh
 
-# 4. El respaldo diario lo ejecuta root
+# 4. root ya ejecuta run.sh cada hora desde su crontab; se quita la copia duplicada de hermes
 crontab -u hermes -l | grep -v 'backup_master/run.sh' | crontab -u hermes -
-echo '0 5 * * * root /usr/local/bin/backup_master/run.sh' > /etc/cron.d/backup-master
-chmod 644 /etc/cron.d/backup-master
+crontab -l | grep -q 'backup_master/run.sh' || echo "AVISO: el crontab de root no ejecuta run.sh; agrégalo con crontab -e"
 
 smartctl -H /dev/nvme0n1 | tail -2
 smartctl -A /dev/nvme0n1 | grep -E 'Percentage Used|Media and Data|Available Spare:'
