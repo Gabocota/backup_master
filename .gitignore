@@ -3,3 +3,4 @@ settings.json
 /target
 *.db
 Cargo.lock
+recolectado/

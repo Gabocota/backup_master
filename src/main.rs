@@ -7,7 +7,37 @@ use std::path::Path;
 use chrono::{Local};
 use walkdir::WalkDir;
 
-const MAX_COPIES: usize = 2;
+const MAX_COPIES: usize = 7;
+
+fn is_sqlite(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 16];
+    fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map(|_| &header == b"SQLite format 3\0")
+        .unwrap_or(false)
+}
+
+// Una base SQLite en uso no se puede copiar byte a byte: la copia puede quedar
+// a medias y los cambios recientes viven en el archivo -wal. VACUUM INTO genera
+// una copia consistente y autosuficiente aunque la aplicación esté escribiendo.
+fn copy_file(source: &Path, destination: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if is_sqlite(source) {
+        let connection = Connection::open_with_flags(source, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        match connection.execute("VACUUM INTO ?1", params![destination.to_string_lossy()]) {
+            Ok(_) => return Ok(()),
+            Err(e) => eprintln!("AVISO: VACUUM INTO falló en {:?} ({}), se copia el archivo tal cual", source, e),
+        }
+    }
+    fs::copy(source, destination)?;
+    Ok(())
+}
+
+// Los diarios -wal, -shm y -journal ya quedan incorporados en la copia de VACUUM INTO.
+fn is_sqlite_journal(path: &Path) -> bool {
+    let name = path.to_string_lossy();
+    name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal")
+}
 
 fn track_and_prune(db: &Connection, target: &str, path: &str, created_at: i64) -> Result<(), Box<dyn std::error::Error>> {
     db.execute(
@@ -63,7 +93,7 @@ fn copy(src: &str, targ: &str) -> Result<(), Box<dyn std::error::Error>> {
                 format!("Failed to create parent directory {:?}: {}", parent, e)
             })?;
         }
-        fs::copy(&source, &destination).map_err(|e| {
+        copy_file(source, destination).map_err(|e| {
             format!("Failed to copy file {} to {}: {}", src, targ, e)
         })?;
     } else if source.is_dir() {
@@ -78,7 +108,7 @@ fn copy(src: &str, targ: &str) -> Result<(), Box<dyn std::error::Error>> {
                 create_dir_all(&dest_path).map_err(|e| {
                     format!("Failed to create directory {:?}: {}", dest_path, e)
                 })?;
-            } else if !entry.file_type().is_file() {
+            } else if !entry.file_type().is_file() || is_sqlite_journal(entry.path()) {
                 // Sockets, tuberías y enlaces simbólicos de sesiones de Chromium
                 // (SingletonSocket, SingletonCookie) no son copiables ni respaldables.
                 continue;
@@ -88,7 +118,7 @@ fn copy(src: &str, targ: &str) -> Result<(), Box<dyn std::error::Error>> {
                         format!("Failed to create parent directory {:?}: {}", parent, e)
                     })?;
                 }
-                fs::copy(entry.path(), &dest_path).map_err(|e| {
+                copy_file(entry.path(), &dest_path).map_err(|e| {
                     format!("Failed to copy {:?} to {:?}: {}", entry.path(), dest_path, e)
                 })?;
             }
@@ -136,7 +166,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let source_str = target["source"].as_str().unwrap();
         let orig_target_str = target["target"].as_str().unwrap();
 
-        let new_string = if Path::new(orig_target_str).is_dir() {
+        // Se decide por el origen: el destino no existe en la primera corrida, y un
+        // punto en el nombre de una carpeta (gusafe.app-backend) se tomaba por extensión.
+        let new_string = if Path::new(source_str).is_dir() {
             format!("{}_bak{}", orig_target_str, formatted)
         } else {
             let (base, ext) = match orig_target_str.rfind('.') {
@@ -172,7 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 track_and_prune(&db, orig_target_str, target_str, now_ms)?;
                 db.execute(
                     "INSERT INTO timings (target, next) VALUES (?1, ?2)",
-                    params![orig_target_str, now_ms],
+                    params![orig_target_str, now_ms + interval],
                 )?;
                 continue;
             }
